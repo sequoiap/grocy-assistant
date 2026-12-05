@@ -138,6 +138,14 @@ function answeredByProxy(res: Response, data: unknown): boolean {
   return res.ok && (res.headers.get('content-type') ?? '').includes('text/html');
 }
 
+const OFFLINE_MESSAGE = "Can't reach the server. Check your connection and try again.";
+
+/** Tell the app the proxy wants the person, and make the error the caller gets. */
+function stoppedByProxy(): ApiError {
+  proxySignInHandler?.();
+  return new ApiError(0, 'Your sign-in has run out. Sign in again to carry on.', 'proxy_sign_in');
+}
+
 interface RequestOptions {
   body?: unknown;
   /** Don't trigger the global sign-out handler on a plain 401 (login, boot probe). */
@@ -169,7 +177,7 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
     res = await fetch(`/api${path}`, init);
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    throw new ApiError(0, "Can't reach the server. Check your connection and try again.");
+    throw new ApiError(0, OFFLINE_MESSAGE);
   }
 
   if (res.status === 204) return undefined as T;
@@ -182,10 +190,7 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
       data = null;
     }
   }
-  if (answeredByProxy(res, data)) {
-    proxySignInHandler?.();
-    throw new ApiError(0, 'Your sign-in has run out. Sign in again to carry on.', 'proxy_sign_in');
-  }
+  if (answeredByProxy(res, data)) throw stoppedByProxy();
   if (!res.ok) {
     const err = errorFrom(res.status, data);
     // Not for the sign-in calls themselves (quiet401): they are how it is done.
@@ -206,6 +211,21 @@ const put = <T>(path: string, body?: unknown) => request<T>('PUT', path, { body 
 const patch = <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body });
 const del = <T>(path: string) => request<T>('DELETE', path);
 
+/**
+ * Why an upload never got an answer. An XHR can't be told not to follow redirects,
+ * so a proxy sending it to its sign-in page on another site looks exactly like being
+ * offline: the browser stops it at the other site. A plain request, which doesn't
+ * follow them, tells the two apart (and, if it was the proxy, sends the person there).
+ */
+async function whyUploadFailed(): Promise<ApiError> {
+  try {
+    await api.status();
+  } catch (err) {
+    if (isProxySignIn(err)) return err as ApiError;
+  }
+  return new ApiError(0, OFFLINE_MESSAGE);
+}
+
 /** Upload with progress reporting (fetch can't report upload progress). */
 function uploadForm<T>(path: string, form: FormData, onProgress?: (fraction: number) => void): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -216,7 +236,7 @@ function uploadForm<T>(path: string, form: FormData, onProgress?: (fraction: num
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
     };
-    xhr.onerror = () => reject(new ApiError(0, "Can't reach the server. Check your connection and try again."));
+    xhr.onerror = () => void whyUploadFailed().then(reject);
     xhr.onload = () => {
       let data: unknown = null;
       try {
@@ -224,7 +244,10 @@ function uploadForm<T>(path: string, form: FormData, onProgress?: (fraction: num
       } catch {
         data = null;
       }
-      if (xhr.status >= 200 && xhr.status < 300) resolve(data as T);
+      // A redirect the XHR followed to a sign-in page on this same site (see answeredByProxy).
+      const html = (xhr.getResponseHeader('content-type') ?? '').includes('text/html');
+      if (xhr.status >= 200 && xhr.status < 300 && html) reject(stoppedByProxy());
+      else if (xhr.status >= 200 && xhr.status < 300) resolve(data as T);
       else {
         const err = errorFrom(xhr.status, data);
         handleUnauthorized(err);
