@@ -1,5 +1,4 @@
 // Thin typed client for the backend. Same-origin, cookie session.
-import { startAttempt, type Outcome } from './diagnostics';
 import type {
   AIScope,
   AISettingsIn,
@@ -238,7 +237,6 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
     res = null;
     data = null;
     timedOut = false;
-    const done = startAttempt(method, path, attempt + 1);
     const controller = new AbortController();
     const giveUp = () => controller.abort();
     if (opts.signal?.aborted) controller.abort();
@@ -247,12 +245,10 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
       timedOut = true;
       controller.abort();
     }, timeoutMs);
-    let outcome: Outcome = 'network';
     try {
       const answer = await fetch(`/api${path}`, { ...init, signal: controller.signal });
       const text = answer.status === 204 ? '' : await answer.text();
       res = answer; // only once all of it has arrived
-      outcome = 'answered';
       if (text) {
         try {
           data = JSON.parse(text);
@@ -262,17 +258,12 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        if (!timedOut) {
-          done('aborted');
-          throw err; // the caller gave up on it
-        }
-        outcome = 'timeout';
+        if (!timedOut) throw err; // the caller gave up on it
       }
     } finally {
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', giveUp);
     }
-    done(outcome, res?.status);
     if (attempt >= retries.length || !answerLost(res, data)) break;
     await sleep(retries[attempt]);
   }
