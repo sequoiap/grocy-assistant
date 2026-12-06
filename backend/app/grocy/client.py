@@ -225,10 +225,6 @@ _dirty: dict[str, float] = {}  # API base -> when it was outdated (time.monotoni
 # API base -> (Grocy's db-changed-time when the snapshot was fetched, and when that was)
 _changed: dict[str, tuple[str, float]] = {}
 _no_changed_time: set[str] = set()  # API bases whose Grocy can't say
-# (API base, API key) -> the refresh under way, shared by everyone who needs it.
-# API base -> (Grocy's db-changed-time when the snapshot was fetched, and when that was)
-_changed: dict[str, tuple[str, float]] = {}
-_no_changed_time: set[str] = set()  # API bases whose Grocy can't say
 # (API base, API key) -> the refresh under way, shared by everyone who needs it, and
 # when it set off: what Grocy changed after that may not be in it.
 # And whether it may skip the download when Grocy says nothing changed: only one asked
