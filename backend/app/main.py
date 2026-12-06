@@ -15,7 +15,7 @@ from .errors import GROCY_UNREACHABLE, ApiError, account_invalid
 from .grocy.client import GrocyError, GrocyUnreachable, grocy_timeout, shared_http_client
 from .idempotency import Idempotency
 from .models import User
-from .routers import auth, diagnostics, grocy_meta, settings, stock, trips
+from .routers import auth, grocy_meta, settings, stock, trips
 from .security import SESSION_COOKIE
 from .services.accounts import check_active_keys, grocy_for, session_user, sign_out_everywhere
 from .services.receipts import fail_interrupted
@@ -127,7 +127,6 @@ def create_app() -> FastAPI:
         grocy_meta.router,
         trips.router,
         stock.router,
-        diagnostics.router,
     ):
         app.include_router(router)
 
