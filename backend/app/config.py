@@ -51,7 +51,7 @@ class Config(BaseSettings):
     grocy_cache_seconds: int = 10
     # How often the Grocy key of each person currently using the app is re-checked,
     # so someone whose Grocy account was deleted is signed out promptly. 0 = never.
-    key_check_seconds: float = 15.0
+    key_check_seconds: float = 60.0
     grocy_timeout_seconds: float = 20.0
     # Requests taking longer than this are logged, to find what makes a slow server
     # slow (together with a note whenever the server was too busy to answer anyone).

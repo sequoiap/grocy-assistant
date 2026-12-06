@@ -466,12 +466,14 @@ def client(tmp_path, monkeypatch, grocy):
 
     from app import config, db, deps, security
     from app.grocy import client as grocy_client
+    from app.routers import grocy_meta
     from app.services import accounts
 
     config.get_config.cache_clear()
     db.reset_engine()
     security.reset_crypto_cache()
     grocy_client.reset_cache()
+    grocy_meta.reset_version_cache()
     accounts.reset_activity()
     deps.reset_warnings()
 
