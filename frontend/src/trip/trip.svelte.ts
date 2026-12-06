@@ -1,6 +1,6 @@
 // State for one open trip page. Every mutation answers with the whole trip,
 // which simply replaces local state; scans merge a single item for speed.
-import { api, ApiError, errorMessage, isGrocyUnreachable } from '../lib/api';
+import { answerWasLost, api, ApiError, errorMessage, isGrocyUnreachable } from '../lib/api';
 import { meta } from '../lib/session.svelte';
 import { reportError, toasts } from '../lib/ui.svelte';
 import type { ItemOut, ReceiptLineOut, ReceiptOut, SubmitResult, TripOut } from '../lib/types';
@@ -125,6 +125,8 @@ export class TripStore {
   report(err: unknown): void {
     reportError(err);
     if (err instanceof ApiError && (err.status === 409 || err.status === 404)) void this.load();
+    // It may have been made all the same; show the trip as the server has it.
+    else if (answerWasLost(err)) void this.load({ quiet: true });
   }
 
   /**

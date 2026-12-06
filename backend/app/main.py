@@ -12,6 +12,7 @@ from .config import ConfigError, get_config
 from .db import init_db, session_scope
 from .errors import GROCY_UNREACHABLE, ApiError, account_invalid
 from .grocy.client import GrocyError, GrocyUnreachable, grocy_timeout, shared_http_client
+from .idempotency import Idempotency
 from .routers import auth, grocy_meta, settings, stock, trips
 from .security import SESSION_COOKIE
 from .services.accounts import check_active_keys, session_user, sign_out_everywhere
@@ -67,6 +68,7 @@ def create_app() -> FastAPI:
         redoc_url=None,
     )
 
+    app.add_middleware(Idempotency)
     app.add_middleware(SlowRequestLog, threshold=get_config().slow_request_seconds)
 
     @app.exception_handler(ApiError)

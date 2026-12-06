@@ -118,3 +118,81 @@ def test_slow_requests_are_logged(caplog):
 
 async def _discard(message):
     pass
+
+
+# --- changes sent again after a lost answer ---------------------------------------
+
+
+def test_a_scan_sent_again_with_the_same_key_counts_once(authed, grocy, trip_id):
+    key = {"Idempotency-Key": "scan-1"}
+    first = authed.post(f"/api/trips/{trip_id}/scan", json={"barcode": MILK}, headers=key)
+    again = authed.post(f"/api/trips/{trip_id}/scan", json={"barcode": MILK}, headers=key)
+    assert again.status_code == first.status_code == 200
+    assert again.json() == first.json()
+    items = authed.get(f"/api/trips/{trip_id}").json()["items"]
+    assert [i["scan_count"] for i in items] == [1]
+
+    other = {"Idempotency-Key": "scan-2"}
+    authed.post(f"/api/trips/{trip_id}/scan", json={"barcode": MILK}, headers=other)
+    items = authed.get(f"/api/trips/{trip_id}").json()["items"]
+    assert [i["scan_count"] for i in items] == [2]
+
+
+def test_an_answer_is_only_replayed_to_the_session_that_made_the_change(client, grocy):
+    from .conftest import ALEX, SAM, another_device, sign_in
+
+    stock_walmart_products(grocy)
+    sam = another_device(client)
+    sign_in(client, ALEX)
+    sign_in(sam, SAM)
+    trip_id = client.post("/api/trips", json={}).json()["id"]
+    key = {"Idempotency-Key": "same-key"}
+    client.post(f"/api/trips/{trip_id}/scan", json={"barcode": MILK}, headers=key)
+    sam.post(f"/api/trips/{trip_id}/scan", json={"barcode": MILK}, headers=key)
+    items = client.get(f"/api/trips/{trip_id}").json()["items"]
+    assert [i["scan_count"] for i in items] == [2]
+
+
+def test_a_retry_arriving_while_the_first_is_still_running_waits_for_it():
+    from app.idempotency import Idempotency
+
+    calls = 0
+    release = asyncio.Event()
+
+    async def slow_app(scope, receive, send):
+        nonlocal calls
+        calls += 1
+        await release.wait()
+        await send({"type": "http.response.start", "status": 201, "headers": []})
+        await send({"type": "http.response.body", "body": f"call {calls}".encode()})
+
+    def request():
+        return {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/trips/1/items",
+            "headers": [(b"idempotency-key", b"k"), (b"cookie", b"ga_session=abc")],
+        }
+
+    async def run():
+        app = Idempotency(slow_app)
+        answers: list[list] = [[], []]
+
+        async def ask(i):
+            async def send(message):
+                answers[i].append(message)
+
+            await app(request(), None, send)
+
+        first = asyncio.create_task(ask(0))
+        await asyncio.sleep(0.01)
+        second = asyncio.create_task(ask(1))
+        await asyncio.sleep(0.01)
+        release.set()
+        await asyncio.gather(first, second)
+        return answers
+
+    first, second = asyncio.run(run())
+    assert calls == 1
+    assert first == second
+    assert first[1]["body"] == b"call 1"
