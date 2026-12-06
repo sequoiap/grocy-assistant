@@ -215,11 +215,22 @@ async def process_receipt(
             log.warning("Grocy unavailable while processing receipt: %s", exc)
 
         with session_scope() as db:
-            receipt = db.get(Receipt, receipt_id)
-            if receipt is None:  # deleted while we were reading it
+
+            def store() -> Receipt | None:
+                # Off the event loop: matching a long receipt is real work.
+                receipt = db.get(Receipt, receipt_id)
+                if receipt is None:  # deleted while we were reading it
+                    return None
+                apply_parsed(db, receipt, parsed, md)
+                matching.rematch(db, receipt.trip, md)
+                # Saved now, not after the AI below: the write lock this holds would
+                # otherwise stop every other change to any trip until the AI answers.
+                db.commit()
+                return receipt
+
+            receipt = await asyncio.to_thread(store)
+            if receipt is None:
                 return
-            apply_parsed(db, receipt, parsed, md)
-            matching.rematch(db, receipt.trip, md)
             if provider is not None and receipt.status == "ready":
                 await matching.ai_rematch(db, receipt.trip, md, provider)
     except Exception as exc:

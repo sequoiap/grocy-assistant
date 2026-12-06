@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from app.grocy.login import find_api_key
 from app.receipts.pipeline import parse_text
 
-from .conftest import ALEX, GROCY, SAM, jpeg_bytes, sign_in
+from .conftest import ALEX, GROCY, SAM, another_device, jpeg_bytes, sign_in
 from .receipts import samples
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -50,7 +50,7 @@ def age_admin_check(by: timedelta) -> None:
 
 def second_device(client) -> TestClient:
     """Another browser talking to the same app: its own cookie jar."""
-    return TestClient(client.app)
+    return another_device(client)
 
 
 # --- signing in ------------------------------------------------------------------

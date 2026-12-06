@@ -463,6 +463,15 @@ def client(tmp_path, monkeypatch, grocy):
     config.get_config.cache_clear()
 
 
+def another_device(first: TestClient, **kwargs) -> TestClient:
+    """Another browser talking to the same app, with its own cookie jar. It shares the
+    app's event loop, as real browsers share the server's: work a request leaves
+    running in the background (reading a receipt) carries on after it answers."""
+    other = TestClient(first.app, **kwargs)
+    other.portal = first.portal
+    return other
+
+
 def sign_in(client, who=ALEX):
     r = client.post("/api/auth/login", json=who)
     assert r.status_code == 200, r.text

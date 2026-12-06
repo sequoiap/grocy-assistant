@@ -268,6 +268,7 @@ environment variable:
 | `GA_TRUSTED_USER_HEADER` | unset | Header a single-sign-on proxy names the user in; see [Behind a single-sign-on proxy](#behind-a-single-sign-on-proxy) |
 | `GA_TRUSTED_PROXIES` | unset | Addresses or networks that header is believed from; required with it |
 | `GA_KEY_CHECK_SECONDS` | `15` | How often the Grocy key of each person using the app is re-checked (`0` turns it off) |
+| `GA_SLOW_REQUEST_SECONDS` | `2` | Requests slower than this are logged, along with any moment the server was too busy to answer anyone (`0` turns both off) |
 
 ## Development
 

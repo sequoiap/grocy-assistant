@@ -7,6 +7,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from .conftest import another_device
+
 HEADER = "X-Proxy-User"
 MINTED = "Grocy Assistant"
 ME = "/api/auth/me"
@@ -34,7 +36,7 @@ def as_user(username: str) -> dict:
 
 def device(client, connecting_from: str = PROXY) -> TestClient:
     """Another browser, with no cookies yet."""
-    return TestClient(client.app, client=(connecting_from, 50000))
+    return another_device(client, client=(connecting_from, 50000))
 
 
 def test_the_header_is_ignored_unless_configured(client, grocy):

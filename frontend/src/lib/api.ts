@@ -63,6 +63,12 @@ export const isGrocyUnreachable = (err: unknown) => hasCode(err, 'grocy_unreacha
 export const isAccountInvalid = (err: unknown) => hasCode(err, 'grocy_account_invalid');
 /** Username and password were right, but the person has to paste an API key to finish signing in. */
 export const isApiKeyRequired = (err: unknown) => hasCode(err, 'api_key_required');
+/**
+ * No answer came back, even after trying again: the change may or may not have
+ * been made. (A change the server answered with an error was not made.)
+ */
+export const answerWasLost = (err: unknown) =>
+  err instanceof ApiError && err.code === null && (err.status === 0 || (err.status >= 502 && err.status <= 504));
 /** A single-sign-on proxy in front of the server wants the person to sign in there first. */
 export const isProxySignIn = (err: unknown) => hasCode(err, 'proxy_sign_in');
 
@@ -82,7 +88,9 @@ function messageFrom(status: number, body: unknown): string {
         .join('; ');
     }
   }
-  if (status === 502 || status === 504) return "Grocy isn't reachable right now. Try again in a moment.";
+  // The server's own errors always say what went wrong (above). A bare 502-504 is
+  // from a reverse proxy in front of it that gave up waiting for an answer.
+  if (status >= 502 && status <= 504) return SLOW_MESSAGE;
   if (status >= 500) return 'The server hit a problem. Try again in a moment.';
   return `Request failed (${status})`;
 }
@@ -139,6 +147,34 @@ function answeredByProxy(res: Response, data: unknown): boolean {
 }
 
 const OFFLINE_MESSAGE = "Can't reach the server. Check your connection and try again.";
+const SLOW_MESSAGE = 'The server is taking too long to answer. Try again in a moment.';
+
+/** How long to wait before each new attempt at a change whose answer got lost. */
+const RETRY_DELAYS_MS = [1000, 2500, 5000];
+
+const CHANGES = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+/**
+ * A fresh key for one change. Sent again with every attempt at it, so the server
+ * makes the change once however many times it arrives (see backend/app/idempotency.py).
+ * Not crypto.randomUUID: that needs HTTPS, and the app may be served over plain HTTP.
+ */
+function idempotencyKey(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Whether the answer to a change never arrived, so it may or may not have been
+ * made: no answer at all, or a proxy in front of the server that gave up waiting.
+ */
+function answerLost(res: Response | null, data: unknown): boolean {
+  if (res === null) return true;
+  if (res.status < 502 || res.status > 504) return false;
+  return !(data && typeof data === 'object' && 'detail' in data);
+}
 
 /** Tell the app the proxy wants the person, and make the error the caller gets. */
 function stoppedByProxy(): ApiError {
@@ -172,24 +208,35 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
     (init.headers as Record<string, string>)['Content-Type'] = 'application/json';
   }
 
-  let res: Response;
-  try {
-    res = await fetch(`/api${path}`, init);
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    throw new ApiError(0, OFFLINE_MESSAGE);
+  // A change whose answer gets lost on the way back is sent again, under the same key.
+  const retries = CHANGES.has(method) ? RETRY_DELAYS_MS : [];
+  if (retries.length) (init.headers as Record<string, string>)['Idempotency-Key'] = idempotencyKey();
+
+  let res: Response | null = null;
+  let data: unknown = null;
+  for (let attempt = 0; ; attempt++) {
+    res = null;
+    data = null;
+    try {
+      const answer = await fetch(`/api${path}`, init);
+      const text = answer.status === 204 ? '' : await answer.text();
+      res = answer; // only once all of it has arrived
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+    if (attempt >= retries.length || !answerLost(res, data)) break;
+    await sleep(retries[attempt]);
   }
+  if (res === null) throw new ApiError(0, OFFLINE_MESSAGE);
 
   if (res.status === 204) return undefined as T;
-  let data: unknown = null;
-  const text = await res.text();
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
-    }
-  }
   if (answeredByProxy(res, data)) throw stoppedByProxy();
   if (!res.ok) {
     const err = errorFrom(res.status, data);

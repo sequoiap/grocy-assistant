@@ -12,10 +12,12 @@ from .config import ConfigError, get_config
 from .db import init_db, session_scope
 from .errors import GROCY_UNREACHABLE, ApiError, account_invalid
 from .grocy.client import GrocyError, GrocyUnreachable, grocy_timeout, shared_http_client
+from .idempotency import Idempotency
 from .routers import auth, grocy_meta, settings, stock, trips
 from .security import SESSION_COOKIE
 from .services.accounts import check_active_keys, session_user, sign_out_everywhere
 from .services.receipts import fail_interrupted
+from .timing import SlowRequestLog, watch_event_loop
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 # One line per request to Grocy is too much now that keys are re-checked all day.
@@ -43,11 +45,13 @@ async def lifespan(app: FastAPI):
     # so its session cookie can never end up on the shared client (grocy/login.py).
     timeout = grocy_timeout(cfg.grocy_timeout_seconds)
     app.state.new_login_http = lambda: httpx.AsyncClient(timeout=timeout)
-    watcher = None
+    watchers = []
     if cfg.key_check_seconds > 0:
-        watcher = asyncio.create_task(_watch_keys(app, cfg.key_check_seconds))
+        watchers.append(asyncio.create_task(_watch_keys(app, cfg.key_check_seconds)))
+    if cfg.slow_request_seconds > 0:
+        watchers.append(asyncio.create_task(watch_event_loop()))
     yield
-    if watcher is not None:
+    for watcher in watchers:
         watcher.cancel()
         with suppress(asyncio.CancelledError):
             await watcher
@@ -63,6 +67,9 @@ def create_app() -> FastAPI:
         openapi_url="/api/openapi.json",
         redoc_url=None,
     )
+
+    app.add_middleware(Idempotency)
+    app.add_middleware(SlowRequestLog, threshold=get_config().slow_request_seconds)
 
     @app.exception_handler(ApiError)
     async def api_error(_: Request, exc: ApiError):

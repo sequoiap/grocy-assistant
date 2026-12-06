@@ -22,7 +22,8 @@ UNREACHABLE = {
 
 
 def cache_expires():
-    """The in-memory copy is now older than GA_GROCY_CACHE_SECONDS."""
+    """The in-memory copy is out of date, and the next request waits for a fresh one
+    (as after the app changed something in Grocy itself)."""
     grocy_client.invalidate_cache(API)
 
 
