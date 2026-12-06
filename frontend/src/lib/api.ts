@@ -1,4 +1,5 @@
 // Thin typed client for the backend. Same-origin, cookie session.
+import { startAttempt, type Outcome } from './diagnostics';
 import type {
   AIScope,
   AISettingsIn,
@@ -151,6 +152,17 @@ const SLOW_MESSAGE = 'The server is taking too long to answer. Try again in a mo
 
 /** How long to wait before each new attempt at a change whose answer got lost. */
 const RETRY_DELAYS_MS = [1000, 2500, 5000];
+/** And before each new attempt at reading something. */
+const READ_RETRY_DELAYS_MS = [300, 1500];
+
+/**
+ * How long one attempt may take before it is given up on and tried again. Without
+ * a limit, a request stuck on a connection that died on the way (seen on iPhones
+ * after reopening the app) hangs for as long as the phone allows: half a minute
+ * or more with the screen stuck loading, though the server answered in 20 ms.
+ */
+const READ_TIMEOUT_MS = 10000;
+const CHANGE_TIMEOUT_MS = 20000;
 
 const CHANGES = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -189,6 +201,10 @@ interface RequestOptions {
   /** Set on the second attempt, after signing in again (see onAccountInvalid). */
   again?: boolean;
   signal?: AbortSignal;
+  /** How long one attempt may take; see READ_TIMEOUT_MS. */
+  timeoutMs?: number;
+  /** False: one attempt only (a poll that will simply ask again soon). */
+  retry?: boolean;
 }
 
 async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
@@ -208,19 +224,35 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
     (init.headers as Record<string, string>)['Content-Type'] = 'application/json';
   }
 
-  // A change whose answer gets lost on the way back is sent again, under the same key.
-  const retries = CHANGES.has(method) ? RETRY_DELAYS_MS : [];
-  if (retries.length) (init.headers as Record<string, string>)['Idempotency-Key'] = idempotencyKey();
+  // An answer that gets lost on the way back (or takes far too long) is asked for
+  // again. A change is sent again under the same key, so it is made only once.
+  const change = CHANGES.has(method);
+  const retries = opts.retry === false ? [] : change ? RETRY_DELAYS_MS : READ_RETRY_DELAYS_MS;
+  if (change) (init.headers as Record<string, string>)['Idempotency-Key'] = idempotencyKey();
+  const timeoutMs = opts.timeoutMs ?? (change ? CHANGE_TIMEOUT_MS : READ_TIMEOUT_MS);
 
   let res: Response | null = null;
   let data: unknown = null;
+  let timedOut = false;
   for (let attempt = 0; ; attempt++) {
     res = null;
     data = null;
+    timedOut = false;
+    const done = startAttempt(method, path, attempt + 1);
+    const controller = new AbortController();
+    const giveUp = () => controller.abort();
+    if (opts.signal?.aborted) controller.abort();
+    opts.signal?.addEventListener('abort', giveUp);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    let outcome: Outcome = 'network';
     try {
-      const answer = await fetch(`/api${path}`, init);
+      const answer = await fetch(`/api${path}`, { ...init, signal: controller.signal });
       const text = answer.status === 204 ? '' : await answer.text();
       res = answer; // only once all of it has arrived
+      outcome = 'answered';
       if (text) {
         try {
           data = JSON.parse(text);
@@ -229,11 +261,22 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
         }
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (!timedOut) {
+          done('aborted');
+          throw err; // the caller gave up on it
+        }
+        outcome = 'timeout';
+      }
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', giveUp);
     }
+    done(outcome, res?.status);
     if (attempt >= retries.length || !answerLost(res, data)) break;
     await sleep(retries[attempt]);
   }
+  if (res === null && timedOut) throw new ApiError(0, SLOW_MESSAGE);
   if (res === null) throw new ApiError(0, OFFLINE_MESSAGE);
 
   if (res.status === 204) return undefined as T;
@@ -308,16 +351,17 @@ function uploadForm<T>(path: string, form: FormData, onProgress?: (fraction: num
 export const api = {
   // auth: people sign in with their Grocy account
   status: () => get<StatusOut>('/status', { quiet401: true }),
-  login: (body: LoginIn) => post<UserOut>('/auth/login', body, { quiet401: true }),
+  // Signing in with a password drives Grocy's own sign-in pages: slow on a slow Grocy.
+  login: (body: LoginIn) => post<UserOut>('/auth/login', body, { quiet401: true, timeoutMs: 45000 }),
   logout: () => post<void>('/auth/logout', undefined, { quiet401: true }),
   me: () => get<UserOut>('/auth/me', { quiet401: true }),
 
   // settings: the "instance" (household default) AI scope is for admins, the rest is for anyone
   settings: () => get<SettingsOut>('/settings'),
   saveAI: (scope: AIScope, body: AISettingsIn) => put<SettingsOut>(`/settings/ai/${scope}`, body),
-  testAI: (scope: AIScope) => post<TestResult>(`/settings/ai/${scope}/test`),
+  testAI: (scope: AIScope) => post<TestResult>(`/settings/ai/${scope}/test`, undefined, { timeoutMs: 60000 }),
   /** Checks the caller's own connection to Grocy. */
-  testGrocy: () => post<TestResult>('/settings/grocy/test'),
+  testGrocy: () => post<TestResult>('/settings/grocy/test', undefined, { timeoutMs: 45000 }),
 
   // Grocy master data
   meta: () => get<GrocyMeta>('/grocy/meta'),
@@ -330,7 +374,8 @@ export const api = {
   createTrip: (kind: TripKind = 'shopping', name = '') => post<TripOut>('/trips', { name, kind }),
   trip: (id: number) => get<TripOut>(`/trips/${id}`),
   /** Cheap check for changes made on another device; never signs the user out. */
-  tripRevision: (id: number) => request<{ revision: number }>('GET', `/trips/${id}/revision`, { quiet401: true }),
+  tripRevision: (id: number) =>
+    request<{ revision: number }>('GET', `/trips/${id}/revision`, { quiet401: true, timeoutMs: 8000, retry: false }),
   renameTrip: (id: number, name: string) => patch<TripOut>(`/trips/${id}`, { name }),
   deleteTrip: (id: number) => del<void>(`/trips/${id}`),
   scan: (id: number, barcode: string) => post<ScanOut>(`/trips/${id}/scan`, { barcode }),
@@ -350,9 +395,11 @@ export const api = {
     post<TripOut>(`/receipts/${receiptId}/reprocess`, { use_ai: useAI }),
   patchLine: (lineId: number, body: LinePatch) => patch<TripOut>(`/receipt-lines/${lineId}`, body),
   lineToItem: (lineId: number, body: LineItemCreate) => post<TripOut>(`/receipt-lines/${lineId}/item`, body),
-  rematch: (id: number, useAI = false) => post<TripOut>(`/trips/${id}/rematch${useAI ? '?use_ai=true' : ''}`),
-  submit: (id: number) => post<SubmitResult>(`/trips/${id}/submit`),
-  undo: (id: number) => post<TripOut>(`/trips/${id}/undo`),
+  rematch: (id: number, useAI = false) =>
+    post<TripOut>(`/trips/${id}/rematch${useAI ? '?use_ai=true' : ''}`, undefined, { timeoutMs: 90000 }),
+  // Books every item in Grocy, one by one: a big trip on a slow Grocy takes a while.
+  submit: (id: number) => post<SubmitResult>(`/trips/${id}/submit`, undefined, { timeoutMs: 120000 }),
+  undo: (id: number) => post<TripOut>(`/trips/${id}/undo`, undefined, { timeoutMs: 120000 }),
 
   // stock: consuming and opening what's at home, straight in Grocy
   stock: () => get<StockProduct[]>('/stock'),

@@ -15,7 +15,7 @@ from .errors import GROCY_UNREACHABLE, ApiError, account_invalid
 from .grocy.client import GrocyError, GrocyUnreachable, grocy_timeout, shared_http_client
 from .idempotency import Idempotency
 from .models import User
-from .routers import auth, grocy_meta, settings, stock, trips
+from .routers import auth, diagnostics, grocy_meta, settings, stock, trips
 from .security import SESSION_COOKIE
 from .services.accounts import check_active_keys, grocy_for, session_user, sign_out_everywhere
 from .services.receipts import fail_interrupted
@@ -121,7 +121,14 @@ def create_app() -> FastAPI:
             return JSONResponse(body, status_code=503)
         return JSONResponse({"detail": exc.message}, status_code=502)
 
-    for router in (auth.router, settings.router, grocy_meta.router, trips.router, stock.router):
+    for router in (
+        auth.router,
+        settings.router,
+        grocy_meta.router,
+        trips.router,
+        stock.router,
+        diagnostics.router,
+    ):
         app.include_router(router)
 
     @app.get("/api/health", include_in_schema=False)
