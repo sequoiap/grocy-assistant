@@ -219,7 +219,6 @@ _save_lock = threading.Lock()
 # API bases whose snapshot is known to be out of date because the app itself just
 # changed something in Grocy: the next master_data() call waits for a fresh copy.
 _dirty: dict[str, float] = {}  # API base -> when it was outdated (time.monotonic())
-# (API base, API key) -> the refresh under way, shared by everyone who needs it.
 # (API base, API key) -> the refresh under way, shared by everyone who needs it, and
 # when it set off: what Grocy changed after that may not be in it.
 _refreshing: dict[tuple[str, str], tuple[asyncio.Task[MasterData], float]] = {}
