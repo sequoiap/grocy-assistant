@@ -261,3 +261,57 @@ def test_grocys_version_isnt_asked_for_on_every_page_load(authed, grocy):
     for _ in range(3):
         assert authed.get("/api/grocy/meta").json()["grocy_version"] == "4.7.1"
     assert grocy.count("GET", "/api/system/info") == 1
+
+
+# --- what the phone saw ------------------------------------------------------------
+
+
+REPORT = {
+    "method": "GET",
+    "path": "/trips/6",
+    "attempt": 1,
+    "outcome": "answered",
+    "status": 200,
+    "ms": 32100,
+    "started_at": "2026-12-06T19:17:57.400Z",
+    "since_visible_ms": 4200,
+    "timing": {
+        "protocol": "h2",
+        "reused_connection": True,
+        "dns_ms": 0,
+        "connect_ms": 0,
+        "before_request_ms": 3,
+        "wait_ms": 32050,
+        "download_ms": 40,
+    },
+}
+
+
+def test_the_phones_slow_requests_are_logged(authed, caplog):
+    timeout = {**REPORT, "attempt": 2, "outcome": "timeout", "status": None, "timing": None}
+    with caplog.at_level("WARNING", logger="app.timing"):
+        r = authed.post("/api/client-timing", json={"reports": [REPORT, timeout]})
+    assert r.status_code == 204
+    lines = [rec.getMessage() for rec in caplog.records if rec.getMessage().startswith("Phone")]
+    assert lines == [
+        "Phone (alex): GET /trips/6 try 1 took 32.1s, answered 200; started"
+        " 2026-12-06T19:17:57.400Z; 4.2s after the app came to the front; h2, reused connection,"
+        " before sending 3ms, waiting for first byte 32050ms, download 40ms",
+        "Phone (alex): GET /trips/6 try 2 took 32.1s, gave up waiting (timeout); started"
+        " 2026-12-06T19:17:57.400Z; 4.2s after the app came to the front; no browser timing",
+    ]
+
+
+def test_reports_from_someone_not_signed_in_are_ignored(client, caplog):
+    with caplog.at_level("WARNING", logger="app.timing"):
+        r = client.post("/api/client-timing", json={"reports": [REPORT]})
+    assert r.status_code == 204
+    assert not [rec for rec in caplog.records if rec.getMessage().startswith("Phone")]
+
+
+def test_a_report_cant_add_lines_to_the_log(authed, caplog):
+    sneaky = {**REPORT, "path": "/trips/6\nFAKE: everything is fine"}
+    with caplog.at_level("WARNING", logger="app.timing"):
+        authed.post("/api/client-timing", json={"reports": [sneaky]})
+    [line] = [rec.getMessage() for rec in caplog.records if rec.getMessage().startswith("Phone")]
+    assert "\n" not in line
