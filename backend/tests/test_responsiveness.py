@@ -255,3 +255,9 @@ def test_grocys_data_is_fetched_as_the_server_starts(authed, grocy, monkeypatch)
     with TestClient(main.create_app()):
         eventually(lambda: API in grocy_client._cache)
     assert grocy.count("GET", PRODUCTS) == before + 1
+
+
+def test_grocys_version_isnt_asked_for_on_every_page_load(authed, grocy):
+    for _ in range(3):
+        assert authed.get("/api/grocy/meta").json()["grocy_version"] == "4.7.1"
+    assert grocy.count("GET", "/api/system/info") == 1

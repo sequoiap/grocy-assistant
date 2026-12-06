@@ -48,6 +48,13 @@ def age_admin_check(by: timedelta) -> None:
             user.admin_checked_at = aware(user.admin_checked_at) - by
 
 
+def eventually(check, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "never happened"
+        time.sleep(0.02)
+
+
 def second_device(client) -> TestClient:
     """Another browser talking to the same app: its own cookie jar."""
     return another_device(client)
@@ -300,21 +307,31 @@ def test_admin_status_is_rechecked_against_grocy_after_an_hour(client, grocy):
     assert client.put("/api/settings/ai/instance", json=house_ai).status_code == 403
     assert client.get("/api/auth/me").json()["is_admin"] is False
     assert client.get("/api/settings").json()["instance_ai"] is None
-    assert sam.get("/api/auth/me").json()["is_admin"] is True
     assert sam.put("/api/settings/ai/instance", json=house_ai).status_code == 200
+    assert sam.get("/api/auth/me").json()["is_admin"] is True
+
+
+def test_opening_the_app_doesnt_wait_for_the_admin_recheck(client, grocy):
+    sign_in(client, ALEX)
+    grocy.users[1]["admin"] = False
+    age_admin_check(timedelta(minutes=61))
+    # Answered straight away with what was known; the check runs on its own...
+    assert client.get("/api/auth/me").json()["is_admin"] is True
+    # ...and the app, which keeps asking while open, hears the new answer next time.
+    eventually(lambda: client.get("/api/auth/me").json()["is_admin"] is False)
 
 
 def test_admin_recheck_keeps_the_last_known_answer_while_grocy_is_down(authed, grocy):
     age_admin_check(timedelta(hours=2))
     grocy.down = True
-    assert authed.get("/api/auth/me").json()["is_admin"] is True
     assert authed.put("/api/settings/ai/instance", json={"mode": "always"}).status_code == 200
+    assert authed.get("/api/auth/me").json()["is_admin"] is True
     assert grocy.refused == 1  # and it doesn't ask again on every request
 
     grocy.down = False
     grocy.users[1]["admin"] = False
     age_admin_check(timedelta(minutes=2))  # the retry is due a minute after the failure
-    assert authed.get("/api/auth/me").json()["is_admin"] is False
+    assert authed.put("/api/settings/ai/instance", json={"mode": "always"}).status_code == 403
 
 
 # --- a Grocy 401 ends the app session ----------------------------------------------
@@ -456,9 +473,16 @@ def test_the_key_check_signs_nobody_out_while_grocy_is_down(authed, grocy, outag
 def test_a_dead_key_found_by_the_admin_recheck_signs_out_too(authed, grocy):
     grocy.api_keys.clear()
     age_admin_check(timedelta(hours=2))
-    r = authed.get("/api/auth/me")
-    assert r.status_code == 401 and r.json() == INVALID
+    authed.get("/api/auth/me")  # sets the check off
+    eventually(lambda: authed.get("/api/auth/me").status_code == 401)
+    assert authed.get("/api/auth/me").json() == INVALID
     assert stored_key(1) is None
+
+    sign_in(authed)
+    grocy.api_keys.clear()
+    age_admin_check(timedelta(hours=2))
+    r = authed.put("/api/settings/ai/instance", json={"mode": "always"})
+    assert r.status_code == 401 and r.json() == INVALID  # this one waited for the check
 
 
 def test_background_receipt_read_survives_the_key_dying(authed, grocy, monkeypatch):
