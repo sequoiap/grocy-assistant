@@ -704,13 +704,14 @@ async def submit(
     trip = _open_trip(db, trip_id)
     if any(r.status == "processing" for r in trip.receipts):
         raise HTTPException(409, "A receipt is still being read. Try again in a moment.")
-    committed, failed, remaining = await submit_trip(db, grocy, trip)
-    md = await grocy.master_data(force=True)
+    outcome = await submit_trip(db, grocy, trip)
     return SubmitResult(
-        committed=committed,
-        failed=failed,
-        remaining=remaining,
-        trip=await _respond(db, trip, md, ai),
+        committed=outcome.committed,
+        failed=outcome.failed,
+        remaining=outcome.remaining,
+        # Not a fresh copy from Grocy: the submit's own copy already has everything it
+        # created, and the shared one is being refreshed in the background.
+        trip=await _respond(db, trip, outcome.md, ai),
     )
 
 
@@ -724,4 +725,6 @@ async def undo(
     """Reverses this trip's stock bookings in Grocy and reopens it for editing."""
     trip = _trip(db, trip_id)
     await undo_trip(db, grocy, trip)
-    return await _respond(db, trip, await grocy.master_data(force=True), ai)
+    md = await grocy.master_data()
+    grocy.refresh_soon()  # stock changed; nothing in this answer depends on it
+    return await _respond(db, trip, md, ai)

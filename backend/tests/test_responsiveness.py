@@ -100,6 +100,9 @@ def test_slow_requests_are_logged(caplog):
 
     async def slow_app(scope, receive, send):
         await asyncio.sleep(0.05)
+        if scope["path"] == "/api/trips/2/submit":
+            timing.note_grocy_call(0.75)
+            timing.note_grocy_call(0.5)
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"{}"})
 
@@ -110,10 +113,13 @@ def test_slow_requests_are_logged(caplog):
     with caplog.at_level("WARNING", logger="app.timing"):
         asyncio.run(call("/api/trips/1"))
         asyncio.run(call("/assets/app.js"))  # only the API is of interest
+        asyncio.run(call("/api/trips/2/submit"))
     messages = [r.getMessage() for r in caplog.records]
-    assert len(messages) == 1
+    assert len(messages) == 2
     assert messages[0].startswith("Slow request: GET /api/trips/1 took ")
     assert messages[0].endswith("s (200)")
+    # How much of it was spent waiting on Grocy.
+    assert messages[1].endswith("s (200); 2 Grocy requests took 1.2s")
 
 
 async def _discard(message):

@@ -7,12 +7,14 @@ stock that was already booked is never repeated.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+from typing import NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..grocy.client import GrocyClient, GrocyError, GrocyUnreachable
+from ..grocy.client import GrocyClient, GrocyError, GrocyUnreachable, MasterData, barcode_variants
 from ..models import LearnedMapping, StoreMapping, Trip, TripItem, utcnow
 from .textmatch import normalize_key
 from .trips import draft_pack, resolve_item
@@ -67,8 +69,25 @@ def learn_from_item(db: Session, item: TripItem) -> None:
             )
 
 
-async def _ensure_product(db: Session, grocy: GrocyClient, item: TripItem) -> None:
-    """Create the drafted product and/or attach the scanned barcode, once."""
+def working_copy(md: MasterData) -> MasterData:
+    """A copy of the snapshot that a submit can add to as it creates things in Grocy.
+
+    Creating a product used to mean refetching all of Grocy's master data (several
+    times: for its pack size, its barcode, and to book it), which made a trip with
+    a few new products take minutes on a slow Grocy. Instead, what the submit
+    creates is added to this copy, which it alone uses, and the shared snapshot is
+    refreshed once, in the background, when it is done."""
+    return dataclasses.replace(
+        md,
+        products=dict(md.products),
+        barcodes=dict(md.barcodes),
+        conversions=dict(md.conversions),
+    )
+
+
+async def _ensure_product(db: Session, grocy: GrocyClient, item: TripItem, md: MasterData) -> None:
+    """Create the drafted product and/or attach the scanned barcode, once. Whatever
+    is created is added to `md`, a working copy (see working_copy)."""
     if item.product_id is None and item.new_product:
         draft = item.new_product
         days = int(draft.get("default_best_before_days") or 0)
@@ -94,17 +113,23 @@ async def _ensure_product(db: Session, grocy: GrocyClient, item: TripItem) -> No
             item.product_id = await grocy.create_object("products", body)
         item.link_barcode = bool(item.barcode)
         db.commit()
+        md.products[item.product_id] = {"id": item.product_id, "active": 1, **body}
 
     # Sold in packs: add the pack conversion and make the pack the purchase unit. Each
     # step checks Grocy first, so a submit that stopped part-way finishes here next time.
     pack = draft_pack(item.new_product) if item.product_id is not None else None
     if pack:
         pack_qu, size = pack
-        md = await grocy.master_data(force=True)
-        product = md.products.get(item.product_id)
+        product = await grocy.get_object("products", item.product_id)
         if product is not None:
+            md.products[item.product_id] = product
             stock_qu = int(product["qu_id_stock"])
-            if (item.product_id, pack_qu, stock_qu) not in md.conversions:
+            existing = await grocy.objects_where(
+                "quantity_unit_conversions", "product_id", item.product_id
+            )
+            if not any(
+                int(c["from_qu_id"]) == pack_qu and int(c["to_qu_id"]) == stock_qu for c in existing
+            ):
                 await grocy.create_object(
                     "quantity_unit_conversions",
                     {
@@ -114,6 +139,8 @@ async def _ensure_product(db: Session, grocy: GrocyClient, item: TripItem) -> No
                         "factor": size,
                     },
                 )
+            md.conversions[(item.product_id, pack_qu, stock_qu)] = size
+            md.conversions[(item.product_id, stock_qu, pack_qu)] = 1 / size
             if int(product.get("qu_id_purchase") or 0) != pack_qu:
                 body = {"qu_id_purchase": pack_qu, "qu_id_price": pack_qu}
                 try:
@@ -123,14 +150,21 @@ async def _ensure_product(db: Session, grocy: GrocyClient, item: TripItem) -> No
                         raise
                     body.pop("qu_id_price")  # older Grocy: no price unit column
                     await grocy.update_object("products", item.product_id, body)
+                md.products[item.product_id] = {**product, **body}
 
     if item.link_barcode and item.barcode and item.product_id is not None:
-        md = await grocy.master_data(force=True)
+        # Known to the snapshot: it's in Grocy already (on this product or another).
+        # Otherwise ask Grocy about just this product's barcodes, in case an earlier,
+        # interrupted submit attached it after the snapshot was taken.
         if md.find_barcode(item.barcode) is None:
-            barcode = {"product_id": item.product_id, "barcode": item.barcode}
-            if pack:
-                barcode |= {"qu_id": pack[0], "amount": 1}  # the barcode is on the pack
-            await grocy.create_object("product_barcodes", barcode)
+            variants = set(barcode_variants(item.barcode))
+            mine = await grocy.objects_where("product_barcodes", "product_id", item.product_id)
+            if not any(str(b.get("barcode", "")).strip() in variants for b in mine):
+                barcode = {"product_id": item.product_id, "barcode": item.barcode}
+                if pack:
+                    barcode |= {"qu_id": pack[0], "amount": 1}  # the barcode is on the pack
+                await grocy.create_object("product_barcodes", barcode)
+                md.barcodes[item.barcode.strip()] = {"qu_id": None, "amount": None, **barcode}
         item.link_barcode = False
         db.commit()
 
@@ -183,49 +217,61 @@ async def _book(db: Session, grocy: GrocyClient, item: TripItem, trip: Trip, res
         raise
 
 
-async def submit_trip(db: Session, grocy: GrocyClient, trip: Trip) -> tuple[int, int, int]:
-    """Returns (committed, failed, remaining).
+class SubmitOutcome(NamedTuple):
+    committed: int
+    failed: int
+    remaining: int
+    # The master data the submit worked from, with everything it created in Grocy.
+    md: MasterData
+
+
+async def submit_trip(db: Session, grocy: GrocyClient, trip: Trip) -> SubmitOutcome:
+    """Books every ready item.
 
     Raises GrocyError if Grocy stops answering (or rejects the key) part-way.
     Items booked before that point stay booked and recorded; the rest are untouched,
     so submitting again later picks up where this left off."""
+    md = working_copy(await grocy.master_data())
     committed = failed = 0
-    for item in trip.items:
-        if item.status not in ("pending", "failed"):
-            continue
-        md = await grocy.master_data()
-        if resolve_item(item, trip, md).state == "needs_product":
-            continue
-        try:
-            # Left over from an earlier attempt that couldn't be rolled back then.
-            await _take_back(db, grocy, item)
-            await _ensure_product(db, grocy, item)
-            md = await grocy.master_data()
-            resolved = resolve_item(item, trip, md)
-            if resolved.product_id is None or resolved.stock_amount <= 0:
-                if not md.reachable:
-                    # An old snapshot can't know a product created a moment ago.
-                    raise GrocyUnreachable("Grocy stopped answering while booking this item")
-                raise GrocyError("Nothing to add: the product or amount is missing")
-            await _book(db, grocy, item, trip, resolved)
-            item.committed_amount = resolved.stock_amount
-            item.status, item.error = "committed", None
-            learn_from_item(db, item)
-            committed += 1
-        except GrocyError as exc:
-            if _about_grocy_not_the_item(exc):
-                raise
-            log.warning("submit of item %s failed: %s", item.id, exc)
-            item.status, item.error = "failed", exc.message
-            failed += 1
-        db.commit()
+    try:
+        for item in trip.items:
+            if item.status not in ("pending", "failed"):
+                continue
+            if resolve_item(item, trip, md).state == "needs_product":
+                continue
+            try:
+                # Left over from an earlier attempt that couldn't be rolled back then.
+                await _take_back(db, grocy, item)
+                await _ensure_product(db, grocy, item, md)
+                resolved = resolve_item(item, trip, md)
+                if resolved.product_id is None or resolved.stock_amount <= 0:
+                    if not md.reachable:
+                        # An old snapshot can't know a product created a moment ago.
+                        raise GrocyUnreachable("Grocy stopped answering while booking this item")
+                    raise GrocyError("Nothing to add: the product or amount is missing")
+                await _book(db, grocy, item, trip, resolved)
+                item.committed_amount = resolved.stock_amount
+                item.status, item.error = "committed", None
+                learn_from_item(db, item)
+                committed += 1
+            except GrocyError as exc:
+                if _about_grocy_not_the_item(exc):
+                    raise
+                log.warning("submit of item %s failed: %s", item.id, exc)
+                item.status, item.error = "failed", exc.message
+                failed += 1
+            db.commit()
+    finally:
+        # Stock (and maybe products) changed: bring the shared snapshot up to date,
+        # once, without making this answer wait for it.
+        grocy.refresh_soon()
 
     remaining = sum(1 for i in trip.items if i.status in ("pending", "failed"))
     if remaining == 0 and any(i.status == "committed" for i in trip.items):
         trip.status = "submitted"
         trip.submitted_at = utcnow()
     db.commit()
-    return committed, failed, remaining - failed
+    return SubmitOutcome(committed, failed, remaining - failed, md)
 
 
 async def undo_trip(db: Session, grocy: GrocyClient, trip: Trip) -> int:

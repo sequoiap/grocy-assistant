@@ -270,6 +270,9 @@ class FakeGrocy:
         if m := re.fullmatch(r"/objects/(\w+)", path):
             table = self.tables.setdefault(m[1], [])
             if request.method == "GET":
+                for condition in request.url.params.get_list("query[]"):
+                    column, _, value = condition.partition("=")  # Grocy's "column=value"
+                    table = [r for r in table if str(r.get(column)) == value]
                 return httpx.Response(200, json=table)
             if m[1] in self.fail_create:
                 return httpx.Response(400, json={"error_message": f"{m[1]} is broken"})
