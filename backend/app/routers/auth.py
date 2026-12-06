@@ -7,14 +7,14 @@ from sqlalchemy.orm import Session
 from .. import __version__
 from ..config import get_config
 from ..db import get_db
-from ..deps import fresh_user, get_http, proxy_user, start_session, user_out
+from ..deps import current_user, get_http, proxy_user, start_session, user_out
 from ..errors import API_KEY_REQUIRED, GROCY_UNREACHABLE, ApiError
 from ..grocy.client import GrocyError, GrocyUnreachable
 from ..grocy.login import ApiKeyRequired, BadCredentials
 from ..models import AuthSession, User
 from ..schemas import LoginIn, MeOut, StatusOut, UserOut
 from ..security import SESSION_COOKIE, hash_token
-from ..services.accounts import sign_in_with_api_key, sign_in_with_password
+from ..services.accounts import recheck_admin, sign_in_with_api_key, sign_in_with_password
 
 router = APIRouter(prefix="/api", tags=["auth"])
 
@@ -85,7 +85,15 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
 
 
 @router.get("/auth/me", response_model=MeOut)
-def me(request: Request, user: User = Depends(fresh_user)):
+async def me(
+    request: Request,
+    user: User = Depends(current_user),
+    http: httpx.AsyncClient = Depends(get_http),
+):
+    """Who is signed in. Asked as the app opens, so it never waits on Grocy: an admin
+    re-check that is due runs in the background, and the app hears the answer the
+    next time it asks (every 20 seconds while it is open)."""
+    recheck_admin(user, http)
     return MeOut(**user_out(user).model_dump(), via_proxy=proxy_user(request) == user.username)
 
 

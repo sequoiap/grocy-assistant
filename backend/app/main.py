@@ -6,6 +6,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import select
 
 from . import __version__
 from .config import ConfigError, get_config
@@ -13,9 +14,10 @@ from .db import init_db, session_scope
 from .errors import GROCY_UNREACHABLE, ApiError, account_invalid
 from .grocy.client import GrocyError, GrocyUnreachable, grocy_timeout, shared_http_client
 from .idempotency import Idempotency
+from .models import User
 from .routers import auth, grocy_meta, settings, stock, trips
 from .security import SESSION_COOKIE
-from .services.accounts import check_active_keys, session_user, sign_out_everywhere
+from .services.accounts import check_active_keys, grocy_for, session_user, sign_out_everywhere
 from .services.receipts import fail_interrupted
 from .timing import SlowRequestLog, watch_event_loop
 
@@ -23,6 +25,28 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 # One line per request to Grocy is too much now that keys are re-checked all day.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
+
+
+async def _warm_grocy_cache(app: FastAPI) -> None:
+    """Fetch Grocy's master data as the server starts, with the key of whoever used
+    the app last, so the first person to open it after a restart doesn't wait for it."""
+    with session_scope() as db:
+        user = db.scalar(
+            select(User)
+            .where(User.grocy_api_key_enc.is_not(None))
+            .order_by(User.admin_checked_at.desc().nulls_last())
+            .limit(1)
+        )
+        if user is None:
+            return
+        try:
+            grocy = grocy_for(user, app.state.http)
+        except GrocyError:
+            return
+    try:
+        await grocy.master_data()
+    except GrocyError as exc:
+        log.info("Couldn't fetch Grocy's data at startup: %s", exc.message)
 
 
 async def _watch_keys(app: FastAPI, every: float) -> None:
@@ -45,7 +69,7 @@ async def lifespan(app: FastAPI):
     # so its session cookie can never end up on the shared client (grocy/login.py).
     timeout = grocy_timeout(cfg.grocy_timeout_seconds)
     app.state.new_login_http = lambda: httpx.AsyncClient(timeout=timeout)
-    watchers = []
+    watchers = [asyncio.create_task(_warm_grocy_cache(app))]
     if cfg.key_check_seconds > 0:
         watchers.append(asyncio.create_task(_watch_keys(app, cfg.key_check_seconds)))
     if cfg.slow_request_seconds > 0:

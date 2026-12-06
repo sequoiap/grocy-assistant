@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import timedelta
 
@@ -19,7 +20,7 @@ from .services.accounts import (
     find_session,
     grocy_for,
     note_seen,
-    refresh_admin,
+    recheck_admin,
     sign_in_from_proxy,
 )
 from .services.settings import resolve_ai
@@ -136,7 +137,11 @@ async def fresh_user(
 ) -> User:
     """The signed-in user, with their admin flag re-checked against Grocy if it is
     more than an hour old. For endpoints where being an admin changes the answer."""
-    await refresh_admin(db, user, http)
+    check = recheck_admin(user, http)
+    if check is not None:
+        if not await asyncio.shield(check):
+            raise account_invalid()
+        db.refresh(user)  # the check saved its answer in a session of its own
     return user
 
 

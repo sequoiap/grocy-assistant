@@ -46,10 +46,14 @@ class Session {
 
   async boot(): Promise<void> {
     this.bootError = null;
+    // Both at once: on a slow server, one after the other is a second round trip
+    // before anything shows. (Who is signed in doesn't depend on the status.)
+    const me = api.me();
+    me.catch(() => {}); // looked at below, unless the status fails first
     try {
       this.status = await api.status();
       try {
-        this.signedIn(await api.me());
+        this.signedIn(await me);
       } catch (err) {
         if (!(err instanceof ApiError && err.status === 401)) throw err;
         this.user = null;

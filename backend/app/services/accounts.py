@@ -182,6 +182,48 @@ async def refresh_admin(db: Session, user: User, http: httpx.AsyncClient) -> Non
     db.commit()
 
 
+_admin_checks: dict[int, asyncio.Task[bool]] = {}  # user id -> the re-check under way
+
+
+def recheck_admin(user: User, http: httpx.AsyncClient) -> asyncio.Task[bool] | None:
+    """Start re-checking `user`'s admin status with Grocy if it's due (or join the
+    check already under way); None when it isn't due. The task resolves to False if
+    Grocy rejected their key, in which case they have been signed out everywhere.
+
+    Running on its own, the check doesn't hold up a request that only wants to know
+    who is signed in (opening the app); requests that need an answer wait for it."""
+    task = _admin_checks.get(user.id)
+    if task is not None:
+        return task
+    checked = aware(user.admin_checked_at)
+    if checked is not None and utcnow() - checked < ADMIN_RECHECK_AFTER:
+        return None
+    task = asyncio.create_task(_recheck_admin(user.id, http))
+    _admin_checks[user.id] = task
+    task.add_done_callback(lambda t: _admin_check_done(user.id, t))
+    return task
+
+
+async def _recheck_admin(user_id: int, http: httpx.AsyncClient) -> bool:
+    with session_scope() as db:
+        user = db.get(User, user_id)
+        if user is None:
+            return True
+        try:
+            await refresh_admin(db, user, http)
+        except GrocyError:  # only ever a 401: Grocy no longer accepts their key
+            sign_out_everywhere(db, user)
+            return False
+    return True
+
+
+def _admin_check_done(user_id: int, task: asyncio.Task) -> None:
+    if _admin_checks.get(user_id) is task:
+        del _admin_checks[user_id]
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        log.warning("Re-checking a user's admin status failed: %s", exc)
+
+
 def find_session(db: Session, token: str | None) -> AuthSession | None:
     """The unexpired session a cookie belongs to. It may be one the app has ended
     (`ended_reason`); those are kept so the device can be told why."""

@@ -1,3 +1,5 @@
+import time
+
 from fastapi import APIRouter, Depends
 
 from ..config import get_config
@@ -20,17 +22,37 @@ def _plural(md, qu_id: int) -> str:
     return unit.get("name_plural") or unit["name"]
 
 
+# Grocy's version only changes when it's upgraded; asking on every page load cost a
+# round trip to Grocy each time the review screen opened.
+VERSION_KEEP_SECONDS = 3600.0
+_versions: dict[str, tuple[str | None, float]] = {}  # Grocy base -> (version, when asked)
+
+
+async def _grocy_version(grocy: GrocyClient) -> str | None:
+    known = _versions.get(grocy.base_url)
+    if known is not None and time.monotonic() - known[1] < VERSION_KEEP_SECONDS:
+        return known[0]
+    try:
+        version = ((await grocy.system_info()).get("grocy_version") or {}).get("Version")
+    except GrocyError as exc:
+        if exc.status == 401:
+            raise
+        return known[0] if known else None
+    _versions[grocy.base_url] = (version, time.monotonic())
+    return version
+
+
+def reset_version_cache() -> None:
+    _versions.clear()
+
+
 @router.get("/meta", response_model=GrocyMeta)
 async def meta(grocy: GrocyClient = Depends(get_grocy)):
     """Locations, stores and units for the pickers in the review screen."""
     md = await grocy.master_data(get_config().grocy_cache_seconds)
     version = None
     if md.reachable:  # no point asking a Grocy that just failed to answer
-        try:
-            version = ((await grocy.system_info()).get("grocy_version") or {}).get("Version")
-        except GrocyError as exc:
-            if exc.status == 401:
-                raise
+        version = await _grocy_version(grocy)
     units = [u for u in md.quantity_units.values() if int(u.get("active", 1) or 0)]
     return GrocyMeta(
         grocy_version=version,
