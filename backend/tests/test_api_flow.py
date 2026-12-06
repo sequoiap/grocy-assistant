@@ -253,6 +253,31 @@ def test_pack_setup_finishes_on_the_next_submit(authed, grocy):
     assert grocy.bookings[0]["amount"] == 24
 
 
+def test_new_products_dont_refetch_all_of_grocy_per_item(authed, grocy):
+    """Each new product used to cost three full refetches of Grocy's master data
+    (pack size, barcode, booking): minutes for a trip with a few on a slow Grocy."""
+    trip_id = authed.post("/api/trips", json={}).json()["id"]
+    for n, code in enumerate(["0011110000011", "0011110000028", "0011110000035"]):
+        item = authed.post(f"/api/trips/{trip_id}/scan", json={"barcode": code}).json()["item"]
+        draft = (
+            {**EGG_PACK, "name": f"Eggs {n}"}
+            if n
+            else {"name": "Eggs", "location_id": 1, "qu_id": 1}
+        )
+        r = authed.patch(f"/api/trips/{trip_id}/items/{item['id']}", json={"new_product": draft})
+        assert r.status_code == 200
+    before = grocy.count("GET", "/api/objects/products")
+
+    result = authed.post(f"/api/trips/{trip_id}/submit").json()
+    assert (result["committed"], result["failed"]) == (3, 0)
+    # At most the one refresh it sets off in the background when it is done.
+    assert grocy.count("GET", "/api/objects/products") - before <= 1
+    assert [b["amount"] for b in grocy.bookings] == [1, 24, 24]
+    assert len(grocy.tables["product_barcodes"]) == 3
+    assert [i["state"] for i in result["trip"]["items"]] == ["committed"] * 3
+    assert [i["name"] for i in result["trip"]["items"]] == ["Eggs", "Eggs 1", "Eggs 2"]
+
+
 def test_pack_draft_validation(authed, grocy):
     trip_id, item = _scan_new(authed, grocy)
     url = f"/api/trips/{trip_id}/items/{item['id']}"

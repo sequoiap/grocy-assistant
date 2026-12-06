@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from ..config import get_config
+from ..timing import note_grocy_call
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +27,8 @@ RETRY_AFTER_SECONDS = 10.0
 # off before answering from the snapshot anyway: long enough for a Grocy that is back
 # to be noticed at once, short enough that a dead one doesn't hold anybody up.
 OUTAGE_PEEK_SECONDS = 2.0
+# Answers bigger than this are decoded on a worker thread, not the event loop.
+LARGE_ANSWER_BYTES = 64 * 1024
 # What a reverse proxy answers when the Grocy behind it is down.
 GATEWAY_STATUSES = (502, 503, 504)
 # A Grocy that signs people in from a proxy's header (ReverseProxyAuthMiddleware)
@@ -215,15 +218,16 @@ _saved: dict[str, str] = {}  # API base -> the JSON last written to disk
 _save_lock = threading.Lock()
 # API bases whose snapshot is known to be out of date because the app itself just
 # changed something in Grocy: the next master_data() call waits for a fresh copy.
-_dirty: set[str] = set()
-# (API base, API key) -> the refresh under way, shared by everyone who needs it.
-_refreshing: dict[tuple[str, str], asyncio.Task[MasterData]] = {}
+_dirty: dict[str, float] = {}  # API base -> when it was outdated (time.monotonic())
+# (API base, API key) -> the refresh under way, shared by everyone who needs it, and
+# when it set off: what Grocy changed after that may not be in it.
+_refreshing: dict[tuple[str, str], tuple[asyncio.Task[MasterData], float]] = {}
 
 
 def invalidate_cache(base_url: str) -> None:
     """Make the next master_data() call wait for a fresh copy. The snapshot itself is
     kept: it is still the best answer available if that refresh can't reach Grocy."""
-    _dirty.add(base_url)
+    _dirty[base_url] = time.monotonic()
 
 
 def _note_outage(base_url: str) -> None:
@@ -335,6 +339,7 @@ class GrocyClient:
         self._http = http
 
     async def _request(self, method: str, path: str, **kwargs) -> Any:
+        started = time.monotonic()
         try:
             resp = await self._http.request(
                 method,
@@ -343,10 +348,12 @@ class GrocyClient:
                 **kwargs,
             )
         except httpx.HTTPError as exc:
+            note_grocy_call(time.monotonic() - started)
             _note_outage(self.base_url)
             raise GrocyUnreachable(
                 f"Could not reach Grocy: {exc.__class__.__name__}: {exc}"
             ) from exc
+        note_grocy_call(time.monotonic() - started)
         if resp.status_code == 401:
             raise GrocyError("Grocy rejected the API key", 401)
         if resp.status_code in GATEWAY_STATUSES:
@@ -366,7 +373,11 @@ class GrocyClient:
         if resp.status_code == 204 or not resp.content:
             return None
         try:
-            return resp.json()
+            if len(resp.content) < LARGE_ANSWER_BYTES:
+                return resp.json()
+            # All products, all barcodes, the whole stock: decoding megabytes of JSON
+            # takes long enough on a small server to hold up everyone else's requests.
+            return await asyncio.to_thread(json.loads, resp.content)
         except ValueError as exc:
             raise GrocyError(
                 "Grocy returned something that isn't JSON - is the URL correct?", resp.status_code
@@ -401,6 +412,23 @@ class GrocyClient:
 
     async def objects(self, entity: str) -> list[dict]:
         return await self._request("GET", f"/objects/{entity}") or []
+
+    async def objects_where(self, entity: str, column: str, value: int | str) -> list[dict]:
+        """The rows of `entity` whose `column` equals `value`: Grocy filters them, so a
+        product's few rows don't cost the whole table. (Filtered here as well, in case
+        a Grocy doesn't understand the filter and answers with every row.)"""
+        rows = await self._request(
+            "GET", f"/objects/{entity}", params={"query[]": f"{column}={value}"}
+        )
+        return [r for r in rows or [] if str(r.get(column)) == str(value)]
+
+    async def get_object(self, entity: str, object_id: int) -> dict | None:
+        try:
+            return await self._request("GET", f"/objects/{entity}/{object_id}")
+        except GrocyError as exc:
+            if exc.status in (400, 404):
+                return None
+            raise
 
     async def create_object(self, entity: str, data: dict) -> int:
         result = await self._request("POST", f"/objects/{entity}", json=data)
@@ -526,7 +554,8 @@ class GrocyClient:
         if time.monotonic() < _retry_at.get(self.base_url, 0.0):
             return cached  # a refresh failed moments ago; don't ask again yet
         if force or self.base_url in _dirty:
-            return await self._refresh()
+            # Fresh as of now, or at least as of the app's last change to Grocy.
+            return await self._refresh(since=time.monotonic() if force else _dirty[self.base_url])
         if cached.reachable and time.monotonic() - cached.fetched_at < max_age:
             return cached
         refresh = self._refresh_task()
@@ -537,24 +566,34 @@ class GrocyClient:
                 return refresh.result()
         return _cache.get(self.base_url, cached)
 
-    def _refresh_task(self) -> asyncio.Task[MasterData]:
+    def refresh_soon(self) -> None:
+        """Start fetching a fresh copy now, without waiting for it: whoever asks next
+        (for a copy the app outdated itself, which they must wait for) waits less."""
+        self._refresh_task(since=_dirty.get(self.base_url))
+
+    def _refresh_task(self, since: float | None = None) -> asyncio.Task[MasterData]:
         """The refresh under way with this key, or a new one. One at a time per key:
-        devices polling together don't each set off a dozen requests to Grocy."""
+        devices polling together don't each set off a dozen requests to Grocy. A
+        refresh that set off before `since` is not good enough; a new one is started
+        (it may run alongside the old one, whose answer is then kept out of the cache)."""
         key = (self.base_url, self._api_key)
-        task = _refreshing.get(key)
-        if task is None:
-            task = asyncio.create_task(self._fetch_and_store())
-            _refreshing[key] = task
-            task.add_done_callback(lambda t: _refresh_done(key, t))
+        running = _refreshing.get(key)
+        if running is not None:
+            task, started = running
+            if not task.done() and (since is None or started >= since):
+                return task
+        started = time.monotonic()
+        task = asyncio.create_task(self._fetch_and_store(started))
+        _refreshing[key] = (task, started)
+        task.add_done_callback(lambda t: _refresh_done(key, t))
         return task
 
-    async def _refresh(self) -> MasterData:
+    async def _refresh(self, since: float | None = None) -> MasterData:
         # Shielded: a request given up on (the browser went away) mustn't take the
         # refresh that others may be waiting on down with it.
-        return await asyncio.shield(self._refresh_task())
+        return await asyncio.shield(self._refresh_task(since))
 
-    async def _fetch_and_store(self) -> MasterData:
-        started = time.monotonic()
+    async def _fetch_and_store(self, started: float) -> MasterData:
         try:
             raw = await self._fetch_master_data()
         except GrocyError as exc:
@@ -578,7 +617,10 @@ class GrocyClient:
         if current is None or current.fetched_at <= started or not current.reachable:
             _cache[self.base_url] = md
         _retry_at.pop(self.base_url, None)
-        _dirty.discard(self.base_url)
+        # A refresh that set off before the app last changed Grocy may not have that
+        # change in it; only one that set off afterwards brings the copy up to date.
+        if _dirty.get(self.base_url, float("inf")) <= started:
+            del _dirty[self.base_url]
         return _cache[self.base_url]
 
     async def _fetch_master_data(self) -> dict[str, Any]:
@@ -617,7 +659,8 @@ class GrocyClient:
 
 
 def _refresh_done(key: tuple[str, str], task: asyncio.Task) -> None:
-    if _refreshing.get(key) is task:
+    running = _refreshing.get(key)
+    if running is not None and running[0] is task:
         del _refreshing[key]
     if not task.cancelled() and (exc := task.exception()) is not None:
         # Whoever was waiting on it has it; a refresh nobody waited on just logs.
