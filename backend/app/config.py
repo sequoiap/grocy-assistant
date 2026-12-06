@@ -46,7 +46,9 @@ class Config(BaseSettings):
     max_upload_mb: int = 25
     # Below this OCR confidence the AI fallback (if configured) is consulted.
     ocr_confidence_threshold: float = 0.6
-    grocy_cache_seconds: int = 30
+    # How old the copy of Grocy's master data may get before it is checked again in
+    # the background. A check that finds nothing changed in Grocy is one tiny request.
+    grocy_cache_seconds: int = 10
     # How often the Grocy key of each person currently using the app is re-checked,
     # so someone whose Grocy account was deleted is signed out promptly. 0 = never.
     key_check_seconds: float = 15.0

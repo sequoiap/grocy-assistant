@@ -1,5 +1,6 @@
 """Shared fixtures: an app instance on a throwaway data dir, talking to a fake Grocy."""
 
+import hashlib
 import io
 import json
 import re
@@ -49,6 +50,7 @@ class FakeGrocy:
         self.fail_create: set[str] = set()  # object tables whose POST answers 400
         self.stock_actions: list[dict] = []  # consume and open calls, in order
         self.forbid_stock_changes = False  # consume and open answer 403
+        self.no_changed_time = False  # an old Grocy: no /system/db-changed-time
         # product -> its packages: {"stock_id", "amount", "open", "best_before_date"}.
         # Only for tests about one package; the amounts in `stock` still count in all.
         self.entries: dict[int, list[dict]] = {}
@@ -107,6 +109,18 @@ class FakeGrocy:
             for k in self.api_keys
             if k["user_id"] == user_id and description in (None, k["description"])
         ]
+
+    def _changed_time(self) -> str:
+        """Stands in for Grocy's database change time: different whenever anything is."""
+        state = (
+            self.tables,
+            self.bookings,
+            self.entries,
+            self.stock,
+            self.stock_actions,
+            self.undone,
+        )
+        return hashlib.sha1(json.dumps(state, sort_keys=True, default=str).encode()).hexdigest()
 
     def count(self, method: str, path: str) -> int:
         return self.requests.count((method, path))
@@ -267,6 +281,19 @@ class FakeGrocy:
             if not user["admin"]:
                 return httpx.Response(403, json={"error_message": "Permission missing: ADMIN"})
             return httpx.Response(200, json=[{"permission_id": 1}])
+        if path == "/system/db-changed-time":
+            if self.no_changed_time:
+                return httpx.Response(404, json={"error_message": "no route"})
+            return httpx.Response(200, json={"changed_time": self._changed_time()})
+        if path == "/objects/stock" and request.method == "GET":
+            # Like Grocy: one row per package in stock, not one per product.
+            rows = [
+                {"id": n, "product_id": pid, "amount": a / 2}
+                for n, (pid, a) in enumerate(self._amounts().items())
+                if a > 0
+                for _ in range(2)
+            ]
+            return httpx.Response(200, json=rows)
         if m := re.fullmatch(r"/objects/(\w+)", path):
             table = self.tables.setdefault(m[1], [])
             if request.method == "GET":

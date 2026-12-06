@@ -27,6 +27,9 @@ RETRY_AFTER_SECONDS = 10.0
 # off before answering from the snapshot anyway: long enough for a Grocy that is back
 # to be noticed at once, short enough that a dead one doesn't hold anybody up.
 OUTAGE_PEEK_SECONDS = 2.0
+# Grocy's database change time is to the second, so a change made in the same second
+# as a refresh could go unnoticed by the check below; refetch in full this often anyway.
+FULL_REFRESH_SECONDS = 300.0
 # Answers bigger than this are decoded on a worker thread, not the event loop.
 LARGE_ANSWER_BYTES = 64 * 1024
 # What a reverse proxy answers when the Grocy behind it is down.
@@ -219,10 +222,18 @@ _save_lock = threading.Lock()
 # API bases whose snapshot is known to be out of date because the app itself just
 # changed something in Grocy: the next master_data() call waits for a fresh copy.
 _dirty: dict[str, float] = {}  # API base -> when it was outdated (time.monotonic())
+# API base -> (Grocy's db-changed-time when the snapshot was fetched, and when that was)
+_changed: dict[str, tuple[str, float]] = {}
+_no_changed_time: set[str] = set()  # API bases whose Grocy can't say
 # (API base, API key) -> the refresh under way, shared by everyone who needs it.
+# API base -> (Grocy's db-changed-time when the snapshot was fetched, and when that was)
+_changed: dict[str, tuple[str, float]] = {}
+_no_changed_time: set[str] = set()  # API bases whose Grocy can't say
 # (API base, API key) -> the refresh under way, shared by everyone who needs it, and
 # when it set off: what Grocy changed after that may not be in it.
-_refreshing: dict[tuple[str, str], tuple[asyncio.Task[MasterData], float]] = {}
+# And whether it may skip the download when Grocy says nothing changed: only one asked
+# for because the copy got old, never one that must have a change the app just made.
+_refreshing: dict[tuple[str, str], tuple[asyncio.Task[MasterData], float, bool]] = {}
 
 
 def invalidate_cache(base_url: str) -> None:
@@ -250,6 +261,8 @@ def reset_cache() -> None:
     _saved.clear()
     _dirty.clear()
     _refreshing.clear()
+    _changed.clear()
+    _no_changed_time.clear()
 
 
 def _active(rows: list[dict]) -> list[dict]:
@@ -260,9 +273,10 @@ def _stock_table(rows: list[dict] | None) -> dict[int, float] | None:
     if rows is None:
         return None
     out: dict[int, float] = {}
-    for row in rows:
+    for row in rows:  # one per product (/stock) or one per package (/objects/stock)
         try:
-            out[int(row["product_id"])] = float(row.get("amount") or 0)
+            pid = int(row["product_id"])
+            out[pid] = out.get(pid, 0.0) + float(row.get("amount") or 0)
         except (KeyError, TypeError, ValueError):
             continue
     return out
@@ -569,8 +583,9 @@ class GrocyClient:
 
     def refresh_soon(self) -> None:
         """Start fetching a fresh copy now, without waiting for it: whoever asks next
-        (for a copy the app outdated itself, which they must wait for) waits less."""
-        self._refresh_task(since=_dirty.get(self.base_url))
+        (for a copy the app outdated itself, which they must wait for) waits less.
+        A full download: it's asked for because something just changed in Grocy."""
+        self._refresh_task(since=time.monotonic())
 
     def _refresh_task(self, since: float | None = None) -> asyncio.Task[MasterData]:
         """The refresh under way with this key, or a new one. One at a time per key:
@@ -580,12 +595,13 @@ class GrocyClient:
         key = (self.base_url, self._api_key)
         running = _refreshing.get(key)
         if running is not None:
-            task, started = running
-            if not task.done() and (since is None or started >= since):
+            task, started, may_skip = running
+            if not task.done() and (since is None or (started >= since and not may_skip)):
                 return task
         started = time.monotonic()
-        task = asyncio.create_task(self._fetch_and_store(started))
-        _refreshing[key] = (task, started)
+        may_skip = since is None
+        task = asyncio.create_task(self._fetch_and_store(started, may_skip))
+        _refreshing[key] = (task, started, may_skip)
         task.add_done_callback(lambda t: _refresh_done(key, t))
         return task
 
@@ -594,8 +610,25 @@ class GrocyClient:
         # refresh that others may be waiting on down with it.
         return await asyncio.shield(self._refresh_task(since))
 
-    async def _fetch_and_store(self, started: float) -> MasterData:
+    async def _fetch_and_store(self, started: float, may_skip: bool = False) -> MasterData:
         try:
+            changed = await self._db_changed_time()
+            cached = _cache.get(self.base_url)
+            known = _changed.get(self.base_url)
+            if (
+                may_skip
+                and changed is not None
+                and cached is not None
+                and cached.reachable
+                and known is not None
+                and known[0] == changed
+                and time.monotonic() - known[1] < FULL_REFRESH_SECONDS
+            ):
+                # Nothing changed in Grocy since the copy was made: one tiny request
+                # instead of downloading every product, barcode and stock entry again.
+                cached.fetched_at = max(cached.fetched_at, started)
+                _retry_at.pop(self.base_url, None)
+                return cached
             raw = await self._fetch_master_data()
         except GrocyError as exc:
             outage = isinstance(exc, GrocyUnreachable) or (exc.status or 0) >= 500
@@ -617,6 +650,10 @@ class GrocyClient:
         current = _cache.get(self.base_url)
         if current is None or current.fetched_at <= started or not current.reachable:
             _cache[self.base_url] = md
+            if changed is not None:
+                _changed[self.base_url] = (changed, started)
+            else:
+                _changed.pop(self.base_url, None)
         _retry_at.pop(self.base_url, None)
         # A refresh that set off before the app last changed Grocy may not have that
         # change in it; only one that set off afterwards brings the copy up to date.
@@ -649,14 +686,32 @@ class GrocyClient:
             if not _missing_feature(exc):
                 raise
             raw["user_settings"] = {}
+        # What's in stock, per product: shown when reviewing and counting. Read from
+        # the plain stock table: /stock carries a whole product record on every row,
+        # which makes it the biggest download of all.
+        for path in ("/objects/stock", "/stock"):
+            try:
+                raw["stock"] = await self._request("GET", path) or []
+                break
+            except GrocyError as exc:
+                if not _missing_feature(exc):
+                    raise
+                raw["stock"] = None
+        return raw
+
+    async def _db_changed_time(self) -> str | None:
+        """When Grocy's database last changed, as Grocy says; None if it can't say."""
+        if self.base_url in _no_changed_time:
+            return None
         try:
-            # What's in stock, per product: shown when counting an inventory.
-            raw["stock"] = await self._request("GET", "/stock") or []
+            data = await self._request("GET", "/system/db-changed-time")
         except GrocyError as exc:
             if not _missing_feature(exc):
                 raise
-            raw["stock"] = None
-        return raw
+            _no_changed_time.add(self.base_url)
+            return None
+        value = data.get("changed_time") if isinstance(data, dict) else None
+        return str(value) if value else None
 
 
 def _refresh_done(key: tuple[str, str], task: asyncio.Task) -> None:
