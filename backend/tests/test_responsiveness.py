@@ -78,6 +78,7 @@ def test_an_old_copy_is_answered_with_at_once_and_refreshed_behind_the_scenes(
 
 
 def test_devices_asking_together_share_one_refresh(authed, grocy, trip_id):
+    grocy.add_product("Brand New Cereal")  # or the refresh finds nothing to fetch
     cache_ages()
     slow = SlowGrocy(authed, grocy)
     before = grocy.count("GET", PRODUCTS)
@@ -93,6 +94,40 @@ def test_after_changing_grocy_the_next_answer_waits_for_the_fresh_copy(authed, g
     assert store.status_code in (200, 201)
     names = [s["name"] for s in authed.get("/api/grocy/meta").json()["stores"]]
     assert "Aldi" in names
+
+
+def test_an_old_copy_is_only_downloaded_again_when_grocy_changed(authed, grocy, trip_id):
+    before = grocy.count("GET", PRODUCTS)
+    cache_ages()
+    authed.get(f"/api/trips/{trip_id}")
+    eventually(lambda: grocy_client._cache[API].fetched_at > float("-inf"))
+    assert grocy.count("GET", PRODUCTS) == before  # Grocy said nothing changed
+
+    grocy.add_product("Brand New Cereal")
+    cache_ages()
+    authed.get(f"/api/trips/{trip_id}")
+    eventually(lambda: cereal_names(authed) == ["Brand New Cereal"])
+    assert grocy.count("GET", PRODUCTS) == before + 1
+
+
+def test_a_grocy_that_cant_say_when_it_changed_is_downloaded_again(authed, grocy, trip_id):
+    grocy.no_changed_time = True
+    before = grocy.count("GET", PRODUCTS)
+    asked = grocy.count("GET", "/api/system/db-changed-time")
+    for _ in range(2):
+        cache_ages()
+        authed.get(f"/api/trips/{trip_id}")
+        eventually(lambda: grocy_client._cache[API].fetched_at > float("-inf"))
+    assert grocy.count("GET", PRODUCTS) == before + 2
+    # Asked once more, found missing, and not asked again.
+    assert grocy.count("GET", "/api/system/db-changed-time") == asked + 1
+
+
+def test_a_copy_the_app_outdated_itself_is_always_downloaded_again(authed, grocy):
+    before = grocy.count("GET", PRODUCTS)
+    grocy_client.invalidate_cache(API)  # as after the app created something in Grocy
+    authed.get("/api/grocy/meta")
+    assert grocy.count("GET", PRODUCTS) == before + 1
 
 
 def test_slow_requests_are_logged(caplog):
@@ -202,3 +237,21 @@ def test_a_retry_arriving_while_the_first_is_still_running_waits_for_it():
     assert calls == 1
     assert first == second
     assert first[1]["body"] == b"call 1"
+
+
+def test_grocys_data_is_fetched_as_the_server_starts(authed, grocy, monkeypatch):
+    """After a restart, the first person to open the app doesn't wait for it."""
+    from fastapi.testclient import TestClient
+
+    from app import main
+
+    grocy_client.reset_cache()  # as a restart would
+    before = grocy.count("GET", PRODUCTS)
+    monkeypatch.setattr(
+        main,
+        "shared_http_client",
+        lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(grocy.handler)),
+    )
+    with TestClient(main.create_app()):
+        eventually(lambda: API in grocy_client._cache)
+    assert grocy.count("GET", PRODUCTS) == before + 1
