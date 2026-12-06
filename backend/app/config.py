@@ -51,6 +51,10 @@ class Config(BaseSettings):
     # so someone whose Grocy account was deleted is signed out promptly. 0 = never.
     key_check_seconds: float = 15.0
     grocy_timeout_seconds: float = 20.0
+    # Requests taking longer than this are logged, to find what makes a slow server
+    # slow (together with a note whenever the server was too busy to answer anyone).
+    # 0 = don't log them.
+    slow_request_seconds: float = 2.0
 
     @property
     def grocy_base(self) -> str:
