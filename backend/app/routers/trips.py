@@ -2,6 +2,7 @@ from datetime import date
 
 import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -168,10 +169,24 @@ def _count_again(item: TripItem) -> None:
         item.quantity += 1
 
 
-def _respond(db: Session, trip: Trip, md: MasterData, ai: AIProvider | None) -> TripOut:
-    db.commit()
-    db.refresh(trip)
-    return trip_out(db, trip, md, ai is not None)
+async def _respond(
+    db: Session, trip: Trip, md: MasterData, ai: AIProvider | None, *, rematch: bool = False
+) -> TripOut:
+    """Save the trip (matching it again first, if asked) and answer with all of it.
+
+    Matching and building the answer are the slow parts of a request on a small
+    server, so they run on a worker thread: the event loop stays free to answer
+    other devices meanwhile, and a write waiting on SQLite's lock waits there too."""
+
+    def work() -> TripOut:
+        if rematch:
+            db.flush()
+            matching.rematch(db, trip, md)
+        db.commit()
+        db.refresh(trip)
+        return trip_out(db, trip, md, ai is not None)
+
+    return await run_in_threadpool(work)
 
 
 # --- trips ---------------------------------------------------------------------
@@ -202,7 +217,7 @@ async def create_trip(
 ):
     trip = Trip(user_id=user.id, name=body.name.strip(), kind=body.kind)
     db.add(trip)
-    return _respond(db, trip, await _md(grocy), ai)
+    return await _respond(db, trip, await _md(grocy), ai)
 
 
 @router.get("/trips/{trip_id}", response_model=TripOut)
@@ -212,7 +227,8 @@ async def get_trip(
     grocy: GrocyClient = Depends(get_grocy),
     ai: AIProvider | None = Depends(get_ai),
 ):
-    return trip_out(db, _trip(db, trip_id), await _md(grocy), ai is not None)
+    md = await _md(grocy)
+    return await run_in_threadpool(trip_out, db, _trip(db, trip_id), md, ai is not None)
 
 
 @router.get("/trips/{trip_id}/revision", response_model=RevisionOut)
@@ -232,7 +248,7 @@ async def rename_trip(
 ):
     trip = _trip(db, trip_id)
     trip.name = body.name.strip()
-    return _respond(db, trip, await _md(grocy), ai)
+    return await _respond(db, trip, await _md(grocy), ai)
 
 
 @router.delete("/trips/{trip_id}", status_code=204)
@@ -303,11 +319,15 @@ async def scan(
                 db.commit()
                 return ScanOut(item=item_out(other, trip, md), duplicate=True)
     trip.items.append(item)
-    db.flush()
-    matching.rematch(db, trip, md)
-    db.commit()
-    db.refresh(item)
-    return ScanOut(item=item_out(item, trip, md), duplicate=False)
+
+    def work() -> ScanOut:  # off the event loop, like _respond
+        db.flush()
+        matching.rematch(db, trip, md)
+        db.commit()
+        db.refresh(item)
+        return ScanOut(item=item_out(item, trip, md), duplicate=False)
+
+    return await run_in_threadpool(work)
 
 
 @router.post("/trips/{trip_id}/items", response_model=TripOut, status_code=201)
@@ -323,9 +343,7 @@ async def add_item(
     item = TripItem(source="manual", quantity=body.quantity)
     _set_product(item, body.product_id, md)
     trip.items.append(item)
-    db.flush()
-    matching.rematch(db, trip, md)
-    return _respond(db, trip, md, ai)
+    return await _respond(db, trip, md, ai, rematch=True)
 
 
 @router.patch("/trips/{trip_id}/items/{item_id}", response_model=TripOut)
@@ -397,9 +415,7 @@ async def patch_item(
         item.status = "skipped" if body.skipped else "pending"
         item.error = None
 
-    db.flush()
-    matching.rematch(db, trip, md)
-    return _respond(db, trip, md, ai)
+    return await _respond(db, trip, md, ai, rematch=True)
 
 
 @router.patch("/trips/{trip_id}/items", response_model=TripOut)
@@ -436,7 +452,7 @@ async def patch_items(
         if body.skipped is not None:
             item.status = "skipped" if body.skipped else "pending"
             item.error = None
-    return _respond(db, trip, md, ai)
+    return await _respond(db, trip, md, ai)
 
 
 @router.delete("/trips/{trip_id}/items/{item_id}", response_model=TripOut)
@@ -450,14 +466,14 @@ async def delete_item(
     trip = _open_trip(db, trip_id)
     item = _item(trip, item_id)
     _editable(item)
+    # Before changing anything: a change flushed to SQLite holds its write lock, and
+    # nothing should hold that while waiting on Grocy.
+    md = await _md(grocy)
     if item.source == "receipt" and item.match_method == "learned" and item.receipt_line:
         # Otherwise the remembered mapping would recreate it on the next rematch.
         item.receipt_line.dismissed = True
     trip.items.remove(item)
-    db.flush()
-    md = await _md(grocy)
-    matching.rematch(db, trip, md)
-    return _respond(db, trip, md, ai)
+    return await _respond(db, trip, md, ai, rematch=True)
 
 
 # --- receipts ------------------------------------------------------------------
@@ -485,7 +501,9 @@ async def upload_receipt(
             if len(data) > limit:
                 raise HTTPException(413, f"Photos must be under {get_config().max_upload_mb} MB")
             try:
-                saved.append(save_upload(data))
+                # Decoding, turning and shrinking a phone photo takes a while on a
+                # small server; nobody else's request should wait on it.
+                saved.append(await run_in_threadpool(save_upload, data))
             except ValueError as exc:
                 raise HTTPException(415, str(exc)) from exc
             receipt.images.append(ReceiptImage(position=pos, filename=saved[-1]))
@@ -496,7 +514,7 @@ async def upload_receipt(
     trip.receipts.append(receipt)
     db.commit()
     schedule_processing(http, receipt.id, user.id)
-    return _respond(db, trip, await _md(grocy), ai)
+    return await _respond(db, trip, await _md(grocy), ai)
 
 
 @router.get("/receipts/{receipt_id}/images/{image_id}")
@@ -543,7 +561,7 @@ async def patch_receipt(
                 db.add(StoreMapping(store_key=receipt.store_key, shopping_location_id=store_id))
             else:
                 mapping.shopping_location_id = store_id
-    return _respond(db, receipt.trip, md, ai)
+    return await _respond(db, receipt.trip, md, ai)
 
 
 @router.delete("/receipts/{receipt_id}", response_model=TripOut)
@@ -555,6 +573,7 @@ async def delete_receipt(
 ):
     receipt = _receipt(db, receipt_id)
     trip = receipt.trip
+    md = await _md(grocy)  # before changing anything (see delete_item)
     line_ids = {line.id for line in receipt.lines}
     if any(i.status == "committed" and i.receipt_line_id in line_ids for i in trip.items):
         raise HTTPException(409, "Items from this receipt are already in Grocy")
@@ -564,10 +583,7 @@ async def delete_receipt(
             item.match_score = item.match_method = None
     filenames = [img.filename for img in receipt.images]
     trip.receipts.remove(receipt)
-    db.flush()
-    md = await _md(grocy)
-    matching.rematch(db, trip, md)
-    out = _respond(db, trip, md, ai)
+    out = await _respond(db, trip, md, ai, rematch=True)
     for name in filenames:
         image_path(name).unlink(missing_ok=True)
     return out
@@ -594,7 +610,7 @@ async def reprocess_receipt(
     receipt.status, receipt.error = "processing", None
     db.commit()
     schedule_processing(http, receipt.id, user.id, force_ai=body.use_ai)
-    return _respond(db, receipt.trip, await _md(grocy), ai)
+    return await _respond(db, receipt.trip, await _md(grocy), ai)
 
 
 @router.patch("/receipt-lines/{line_id}", response_model=TripOut)
@@ -607,6 +623,7 @@ async def patch_line(
 ):
     line = _line(db, line_id)
     trip = line.receipt.trip
+    md = await _md(grocy)  # before changing anything (see delete_item)
     if body.description is not None:
         line.description = body.description.strip()[:255]
     if body.quantity is not None:
@@ -626,10 +643,7 @@ async def patch_line(
                 else:
                     item.receipt_line = None
                     item.match_score = item.match_method = None
-    db.flush()
-    md = await _md(grocy)
-    matching.rematch(db, trip, md)
-    return _respond(db, trip, md, ai)
+    return await _respond(db, trip, md, ai, rematch=True)
 
 
 @router.post("/receipt-lines/{line_id}/item", response_model=TripOut, status_code=201)
@@ -654,7 +668,7 @@ async def line_to_item(
     line.dismissed = False
     item.receipt_line = line
     trip.items.append(item)
-    return _respond(db, trip, md, ai)
+    return await _respond(db, trip, md, ai)
 
 
 # --- matching & submit ---------------------------------------------------------
@@ -670,12 +684,12 @@ async def rematch_trip(
 ):
     trip = _open_trip(db, trip_id)
     md = await grocy.master_data(force=True)
-    matching.rematch(db, trip, md)
+    await run_in_threadpool(matching.rematch, db, trip, md)
     if use_ai:
         if ai is None:
             raise HTTPException(409, "No AI provider is configured")
         await matching.ai_rematch(db, trip, md, ai)
-    return _respond(db, trip, md, ai)
+    return await _respond(db, trip, md, ai)
 
 
 @router.post("/trips/{trip_id}/submit", response_model=SubmitResult)
@@ -696,7 +710,7 @@ async def submit(
         committed=committed,
         failed=failed,
         remaining=remaining,
-        trip=_respond(db, trip, md, ai),
+        trip=await _respond(db, trip, md, ai),
     )
 
 
@@ -710,4 +724,4 @@ async def undo(
     """Reverses this trip's stock bookings in Grocy and reopens it for editing."""
     trip = _trip(db, trip_id)
     await undo_trip(db, grocy, trip)
-    return _respond(db, trip, await grocy.master_data(force=True), ai)
+    return await _respond(db, trip, await grocy.master_data(force=True), ai)

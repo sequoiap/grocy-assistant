@@ -1,12 +1,10 @@
 """AI settings: a household default set by an admin, a personal override per user,
 and which of the two a given person's receipts actually get."""
 
-from fastapi.testclient import TestClient
-
 from app.ai.base import AIError
 from app.receipts.pipeline import parse_text
 
-from .conftest import ALEX, SAM, jpeg_bytes, sign_in
+from .conftest import ALEX, SAM, another_device, jpeg_bytes, sign_in
 from .receipts import samples
 from .test_api_flow import wait_until_read
 
@@ -16,7 +14,7 @@ PERSONAL, INSTANCE = "/api/settings/ai/personal", "/api/settings/ai/instance"
 
 def household(client):
     """Alex (admin) on `client`, Sam (not an admin) on a second device."""
-    sam = TestClient(client.app)
+    sam = another_device(client)
     sign_in(client, ALEX)
     sign_in(sam, SAM)
     return client, sam

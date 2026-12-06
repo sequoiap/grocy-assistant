@@ -265,4 +265,10 @@ def _bump_revisions(session: Session, _context, _instances) -> None:
         if trip is not None and trip not in session.deleted:
             trips[id(trip)] = trip
     for trip in trips.values():
-        trip.revision = (trip.revision or 0) + 1
+        if trip in session.new:
+            trip.revision = (trip.revision or 0) + 1
+        else:
+            # Counted up by the database, not from the number this request read: two
+            # requests changing the same trip at once must leave it two higher, or a
+            # device that looked in between could miss the second change.
+            trip.revision = Trip.revision + 1

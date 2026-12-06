@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -20,6 +22,10 @@ NEVER_DUE = "2999-12-31"  # Grocy's convention for "never overdue"
 # After a failed master-data refresh, serve the snapshot without asking Grocy again
 # for this long, so an outage doesn't put a connection attempt in front of every scan.
 RETRY_AFTER_SECONDS = 10.0
+# While Grocy is marked unreachable, how long a request waits on the refresh it set
+# off before answering from the snapshot anyway: long enough for a Grocy that is back
+# to be noticed at once, short enough that a dead one doesn't hold anybody up.
+OUTAGE_PEEK_SECONDS = 2.0
 # What a reverse proxy answers when the Grocy behind it is down.
 GATEWAY_STATUSES = (502, 503, 504)
 # A Grocy that signs people in from a proxy's header (ReverseProxyAuthMiddleware)
@@ -206,14 +212,18 @@ def _find_in(table: dict[str, dict], barcode: str) -> dict | None:
 _cache: dict[str, MasterData] = {}  # API base -> last good snapshot
 _retry_at: dict[str, float] = {}  # API base -> time.monotonic() before which not to refresh
 _saved: dict[str, str] = {}  # API base -> the JSON last written to disk
+_save_lock = threading.Lock()
+# API bases whose snapshot is known to be out of date because the app itself just
+# changed something in Grocy: the next master_data() call waits for a fresh copy.
+_dirty: set[str] = set()
+# (API base, API key) -> the refresh under way, shared by everyone who needs it.
+_refreshing: dict[tuple[str, str], asyncio.Task[MasterData]] = {}
 
 
 def invalidate_cache(base_url: str) -> None:
-    """Make the next master_data() call refresh. The snapshot itself is kept: it is
-    still the best answer available if that refresh can't reach Grocy."""
-    cached = _cache.get(base_url)
-    if cached is not None:
-        cached.fetched_at = float("-inf")
+    """Make the next master_data() call wait for a fresh copy. The snapshot itself is
+    kept: it is still the best answer available if that refresh can't reach Grocy."""
+    _dirty.add(base_url)
 
 
 def _note_outage(base_url: str) -> None:
@@ -233,6 +243,8 @@ def reset_cache() -> None:
     _cache.clear()
     _retry_at.clear()
     _saved.clear()
+    _dirty.clear()
+    _refreshing.clear()
 
 
 def _active(rows: list[dict]) -> list[dict]:
@@ -284,17 +296,24 @@ def _save_snapshot(base_url: str, raw: dict[str, Any]) -> None:
     """Keep the last good master data on disk so an outage that outlasts an app
     restart can still be bridged. Skipped when nothing changed since the last write."""
     body = json.dumps(raw, sort_keys=True)
-    if _saved.get(base_url) == body:
-        return
-    path = get_config().snapshot_path
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text(json.dumps({"base_url": base_url, "raw": raw}))
-        os.replace(tmp, path)
-    except OSError as exc:
-        log.warning("Couldn't save the Grocy master data snapshot: %s", exc)
-        return
-    _saved[base_url] = body
+    with _save_lock:  # two refreshes (two people's keys) may finish together
+        if _saved.get(base_url) == body:
+            return
+        path = get_config().snapshot_path
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps({"base_url": base_url, "raw": raw}))
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.warning("Couldn't save the Grocy master data snapshot: %s", exc)
+            return
+        _saved[base_url] = body
+
+
+def _build_and_save(base_url: str, raw: dict[str, Any]) -> MasterData:
+    md = _build_master_data(raw)
+    _save_snapshot(base_url, raw)
+    return md
 
 
 def _load_snapshot(base_url: str) -> MasterData | None:
@@ -492,18 +511,50 @@ class GrocyClient:
     async def master_data(self, max_age: float = 30.0, force: bool = False) -> MasterData:
         """The current snapshot, refreshed when older than `max_age` (or `force`).
 
+        A snapshot that is merely old is answered with straight away while a fresh
+        copy is fetched in the background: refreshing means a dozen requests to
+        Grocy, and nobody's scan or edit should wait on that. Only `force`, or a
+        snapshot the app knows it outdated itself (invalidate_cache), waits for it.
+
         If Grocy can't be asked, the last good snapshot is returned instead, marked
         ``reachable=False``; reading and scanning keep working through an outage.
         Raises only when there is no snapshot at all, or when Grocy rejects the key
         (a 401 is not an outage; it means this user has to sign in again)."""
         cached = _cache.get(self.base_url)
-        now = time.monotonic()
-        if now < _retry_at.get(self.base_url, 0.0):
-            if cached is not None:
-                return cached  # a refresh failed moments ago; don't ask again yet
-        elif cached is not None and not force and now - cached.fetched_at < max_age:
+        if cached is None:
+            return await self._refresh()
+        if time.monotonic() < _retry_at.get(self.base_url, 0.0):
+            return cached  # a refresh failed moments ago; don't ask again yet
+        if force or self.base_url in _dirty:
+            return await self._refresh()
+        if cached.reachable and time.monotonic() - cached.fetched_at < max_age:
             return cached
+        refresh = self._refresh_task()
+        if not cached.reachable:
+            # Grocy may be back; if it answers quickly, say so in this very response.
+            done, _ = await asyncio.wait({refresh}, timeout=OUTAGE_PEEK_SECONDS)
+            if done and refresh.exception() is None:
+                return refresh.result()
+        return _cache.get(self.base_url, cached)
 
+    def _refresh_task(self) -> asyncio.Task[MasterData]:
+        """The refresh under way with this key, or a new one. One at a time per key:
+        devices polling together don't each set off a dozen requests to Grocy."""
+        key = (self.base_url, self._api_key)
+        task = _refreshing.get(key)
+        if task is None:
+            task = asyncio.create_task(self._fetch_and_store())
+            _refreshing[key] = task
+            task.add_done_callback(lambda t: _refresh_done(key, t))
+        return task
+
+    async def _refresh(self) -> MasterData:
+        # Shielded: a request given up on (the browser went away) mustn't take the
+        # refresh that others may be waiting on down with it.
+        return await asyncio.shield(self._refresh_task())
+
+    async def _fetch_and_store(self) -> MasterData:
+        started = time.monotonic()
         try:
             raw = await self._fetch_master_data()
         except GrocyError as exc:
@@ -511,7 +562,7 @@ class GrocyClient:
             if not outage:
                 raise
             _retry_at[self.base_url] = time.monotonic() + RETRY_AFTER_SECONDS
-            stale = cached or _load_snapshot(self.base_url)
+            stale = _cache.get(self.base_url) or _load_snapshot(self.base_url)
             if stale is None:
                 raise
             log.warning("Serving the last good Grocy snapshot: %s", exc.message)
@@ -519,12 +570,16 @@ class GrocyClient:
             _cache[self.base_url] = stale
             return stale
 
-        md = _build_master_data(raw)
-        md.fetched_at = time.monotonic()
-        _cache[self.base_url] = md
+        # Turning a few thousand rows into lookup tables and writing them to disk is
+        # real work on a small server; keep it off the loop that answers requests.
+        md = await asyncio.to_thread(_build_and_save, self.base_url, raw)
+        md.fetched_at = started
+        current = _cache.get(self.base_url)
+        if current is None or current.fetched_at <= started or not current.reachable:
+            _cache[self.base_url] = md
         _retry_at.pop(self.base_url, None)
-        _save_snapshot(self.base_url, raw)
-        return md
+        _dirty.discard(self.base_url)
+        return _cache[self.base_url]
 
     async def _fetch_master_data(self) -> dict[str, Any]:
         raw: dict[str, Any] = {}
@@ -559,6 +614,14 @@ class GrocyClient:
                 raise
             raw["stock"] = None
         return raw
+
+
+def _refresh_done(key: tuple[str, str], task: asyncio.Task) -> None:
+    if _refreshing.get(key) is task:
+        del _refreshing[key]
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        # Whoever was waiting on it has it; a refresh nobody waited on just logs.
+        log.info("Refreshing Grocy master data failed: %s", exc)
 
 
 def _missing_feature(exc: GrocyError) -> bool:
